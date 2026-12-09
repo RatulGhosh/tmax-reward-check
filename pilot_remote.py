@@ -16,12 +16,39 @@ import sys
 import time
 
 
+def ssh_failure_code(code, diagnostic):
+    """Only classify transport-layer SSH errors. A remote program's fault stays fatal."""
+    if code != 255:
+        return None
+    text = diagnostic.lower()
+    if any(s in text for s in ("host key verification failed", "host identification has changed",
+                              "offending key", "bad configuration", "bad owner or permissions")):
+        return None
+    if any(s in text for s in ("could not resolve hostname", "no such host", "network is unreachable",
+                              "no route to host", "connection refused", "connection reset by peer",
+                              "broken pipe", "connection timed out", "operation timed out",
+                              "connection closed by remote host", "connection to master lost")):
+        return 75
+    if any(s in text for s in ("permission denied (", "authentication failed", "sign_and_send_pubkey: signing failed",
+                              "user presence required", "authentication token expired")):
+        return 77
+    return None
+
+
+def raise_ssh_failure(code, diagnostic):
+    status = ssh_failure_code(code, diagnostic)
+    if status:
+        print("Managed authentication required" if status == 77 else "Managed transport interrupted", file=sys.stderr)
+        raise SystemExit(status)
+    raise RuntimeError("SSH operation failed: " + diagnostic[-2000:])
+
+
 def ssh_args(cfg):
     return ["ssh", "-T", "-S", cfg["control_socket"], "-o", "BatchMode=yes", "-o",
             "StrictHostKeyChecking=yes", "-o", "ConnectTimeout=15"]
 
 
-def ensure_tunnel(cfg):
+def ensure_tunnel(cfg, existing_only=False):
     directory = Path(cfg["control_socket"]).parent
     if directory.stat().st_uid != os.getuid() or directory.stat().st_mode & 0o077:
         raise ValueError("Private control socket directory required")
@@ -30,6 +57,8 @@ def ensure_tunnel(cfg):
     check = ssh_args(cfg) + ["-O", "check", cfg["ssh_host"]]
     if subprocess.run(check, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
         return
+    if existing_only:
+        raise SystemExit(75)
     # Clear only unconnected socket inodes inside this run's private directory.
     for raw in [cfg["control_socket"], *cfg["sockets"]]:
         path = Path(raw)
@@ -50,11 +79,15 @@ def ensure_tunnel(cfg):
     for local, remote in zip(cfg["sockets"], cfg["remote_sockets"]):
         args.extend(["-L", local + ":" + remote])
     with (directory / "ssh.log").open("ab") as log:
+        offset = log.tell()
+        env = dict(os.environ, SSH_ASKPASS_REQUIRE="never")
         child = subprocess.Popen(args + [cfg["ssh_host"]], start_new_session=True,
-                                 stdin=subprocess.DEVNULL, stdout=log, stderr=log)
+                                 stdin=subprocess.DEVNULL, stdout=log, stderr=log, env=env)
     for _ in range(40):
         if child.poll() is not None:
-            raise RuntimeError("Managed SSH authentication or socket forwarding failed")
+            with (directory / "ssh.log").open("rb") as log:
+                log.seek(max(offset, log.seek(0, 2) - 32768))
+                raise_ssh_failure(child.returncode, log.read().decode(errors="replace"))
         if subprocess.run(check, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
             return
         time.sleep(0.5)
@@ -62,14 +95,23 @@ def ensure_tunnel(cfg):
     raise TimeoutError("Managed SSH transport did not become ready")
 
 
-def exchange(cfg, request, body=b""):
-    ensure_tunnel(cfg)
+def exchange(cfg, request, body=b"", existing_only=False):
+    ensure_tunnel(cfg, existing_only)
     remote = " ".join(shlex.quote(x) for x in
                       [cfg.get("remote_python", "python3"), cfg["remote_helper"], cfg["remote_config"]])
-    command = ssh_args(cfg) + [cfg["ssh_host"], remote]
+    # A multiplexing race must never fall back to another authentication
+    # attempt or an unforwarded connection.
+    command = ssh_args(cfg) + ["-o", "ProxyCommand=false", cfg["ssh_host"], remote]
     payload = json.dumps(request).encode() + b"\n" + body
-    data = subprocess.check_output(command, input=payload, timeout=150)
-    return json.loads(data)
+    result = subprocess.run(command, input=payload, capture_output=True, timeout=150)
+    if result.returncode:
+        diagnostic = result.stderr.decode(errors="replace")
+        if (result.returncode == 255 and diagnostic.strip() in ("", "Connection closed by UNKNOWN port 65535")
+                and subprocess.run(ssh_args(cfg) + ["-O", "check", cfg["ssh_host"]],
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode):
+            raise SystemExit(75)
+        raise_ssh_failure(result.returncode, diagnostic)
+    return json.loads(result.stdout)
 
 
 def probe(path, expected):
@@ -118,7 +160,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", required=True, type=Path)
     commands = parser.add_subparsers(dest="verb", required=True)
-    for verb in ("initial", "identity", "workers", "inspect_workers", "update", "release_workers", "cleanup"):
+    for verb in ("initial", "identity", "workers", "inspect_workers", "update", "release_workers", "cleanup",
+                 "route", "existing_route", "park_workers", "cleanup_connected"):
         sub = commands.add_parser(verb)
         if verb in ("initial", "identity", "workers", "inspect_workers", "update"):
             sub.add_argument("arm", choices=("T0", "T1", "T2"))
@@ -145,12 +188,25 @@ def main():
                     raise TimeoutError("Remote update exceeded its supervision deadline")
                 time.sleep(20)
                 result = exchange(cfg, request)
+        elif args.verb in ("route", "existing_route"):
+            # Prove the same authenticated host/configuration replies. No GPU
+            # or worker is needed to inspect the pinned base manifest.
+            info = exchange(cfg, {"verb":"identity","arm":"T0","stage":"initial"},
+                            existing_only=args.verb == "existing_route")
+            result = {"status":"ready", **info}
+        elif args.verb in ("park_workers", "cleanup_connected"):
+            result = exchange(cfg, {"verb":"release_workers" if args.verb == "park_workers" else "cleanup"},
+                              existing_only=True)
         else:
             request = {k: v for k, v in vars(args).items() if k != "config"}
             result = exchange(cfg, request)
             if args.verb in ("workers", "inspect_workers"):
-                with concurrent.futures.ThreadPoolExecutor(2) as pool:
-                    list(pool.map(lambda path: probe(path, result), cfg["sockets"]))
+                try:
+                    with concurrent.futures.ThreadPoolExecutor(2) as pool:
+                        list(pool.map(lambda path: probe(path, result), cfg["sockets"]))
+                except TimeoutError:
+                    ensure_tunnel(cfg, existing_only=True)
+                    raise
                 result["sockets"] = cfg["sockets"]
         print(json.dumps(result))
 

@@ -14,7 +14,7 @@ import sys
 import tempfile
 import time
 
-from pilot_collect import DEV_SHA256
+from pilot_collect import DEV_SHA256, inference_disconnect
 from pilot_report import compare, load_summary
 
 
@@ -23,6 +23,14 @@ RL_SHA256 = "d0ff60a6676cb98826204cc9bcc943a457d73128bd9270001e24b03f9ed52765"
 SFT_SHA256 = "6426be9f79e8d586acbc1f999558a23a29f824a220eec2f59355fc8770e5e0fd"
 ENCODED_SHA256 = "b12ab3526077c1485395fcf34594160fb66fa9cb28d507ea009d7615373d7842"
 CODE = Path(__file__).resolve().parent
+
+
+class TransportUnavailable(Exception):
+    pass
+
+
+class UserAuthenticationRequired(Exception):
+    pass
 
 
 def write_json(path, value):
@@ -59,27 +67,57 @@ def collection_name(arm, phase, batch):
     return f"{arm}-batch-{batch+1}" if phase == "train" else f"{arm}-{phase}"
 
 
-def scored_baseline_files(directory, checkpoint, image, dev):
+def scored_files(directory, checkpoint, image, tasks, batch):
     contract = directory / "collection.json"
-    if read_json(contract) != {**checkpoint, "paired_seed": 17, "batch": 0,
-                               "mode": "development", "tasks_sha256": DEV_SHA256, "image": image}:
-        raise ValueError("Baseline recovery requires the identical collection contract")
+    if read_json(contract) != {**checkpoint, "paired_seed": 17, "batch": batch or 0,
+                               "mode": "development" if batch is None else "train",
+                               "tasks_sha256": DEV_SHA256 if batch is None else RL_SHA256, "image": image}:
+        raise ValueError("Recovery requires the identical collection contract")
     files = {"collection.json": sha256(contract)}
     for path in sorted((directory / "results").glob("*.json")):
         row = read_json(path)
         job = row["job"]
-        if type(job) is not int or not 1 <= job <= len(dev)*4:
-            raise ValueError(f"Invalid saved baseline job in {path.name}")
-        task, attempt = dev[(job-1)//4], (job-1)%4+1
+        if type(job) is not int or not 1 <= job <= len(tasks)*4:
+            raise ValueError(f"Invalid saved job in {path.name}")
+        task, attempt = tasks[(job-1)//4], (job-1)%4+1
         stem = f"{job:03d}-{task}-{attempt}"
         event_name = row["event_file"]
         if (path.name != stem + ".json" or (row["task_id"], row["attempt"]) != (task, attempt) or
                 row["status"] != "scored" or type(row["reward"]) is not int or row["reward"] not in (0, 1) or
                 Path(event_name).name != event_name or not event_name.startswith(stem+"-")):
-            raise ValueError(f"Invalid saved native baseline score in {path.name}")
+            raise ValueError(f"Invalid saved native score in {path.name}")
         files["results/"+path.name] = sha256(path)
         files["events/"+event_name] = sha256(directory / "events" / event_name)
     return files
+
+
+def preserve_scored(receipt, directory, checkpoint, image, tasks, batch):
+    files = scored_files(directory, checkpoint, image, tasks, batch)
+    if receipt.exists() and any(files.get(k) != v for k, v in read_json(receipt).items()):
+        raise ValueError("A previously complete native score or transcript changed")
+    write_json(receipt, files)
+
+
+def check_legacy_failure(directory):
+    """Earlier collectors signaled all missing native scores through exit code 1."""
+    log = directory / "collector.log"
+    if not log.exists():
+        return
+    with log.open("rb") as f:
+        f.seek(max(0, f.seek(0, 2) - 8192))
+        lines = f.read().decode(errors="replace").splitlines()
+    if not lines:
+        return
+    marker = re.fullmatch(r"RuntimeError: Missing native scores after retries for jobs: (\[[\d, ]+\])", lines[-1])
+    if not marker:
+        return
+    for job in json.loads(marker[1]):
+        prefix = f"{job:03d}-"
+        if any((directory / "results").glob(prefix+"*.json")):
+            continue
+        entries = sorted((directory / "errors").glob(prefix+"*.json"), key=lambda p:p.stat().st_mtime_ns)
+        if not entries or not all(inference_disconnect(read_json(p)) for p in entries[-3:]):
+            raise RuntimeError("An incomplete prior collection contains a non-transport failure")
 
 
 def check_summary(path, known, image, dev, training, batch):
@@ -122,13 +160,17 @@ def run_sequence(root, image, dev, training, remote, collect, wait_t0, tick):
         tick()
         checkpoint = known[(arm, stage)]
         path = root / collection_name(arm, phase, batch) / "summary.json"
+        receipt = runtime / (path.parent.name + "-preserved.json")
+        tasks = dev if batch is None else training[2*batch:2*batch+2]
+        if path.exists() and receipt.exists():
+            preserve_scored(receipt, path.parent, checkpoint, image, tasks, batch)
         if not path.exists():
             recovery = None
             if arm == "T0" and phase == "pre":
                 progress("adopting baseline evaluation", arm, stage)
                 if wait_t0() is False and not path.exists():
                     recovery = runtime / "T0-pre-recovery.json"
-                    files = scored_baseline_files(path.parent, checkpoint, image, dev)
+                    files = scored_files(path.parent, checkpoint, image, dev, None)
                     if recovery.exists():
                         prior = read_json(recovery)
                         if any(files.get(k) != v for k, v in prior["preserved"].items()):
@@ -137,13 +179,24 @@ def run_sequence(root, image, dev, training, remote, collect, wait_t0, tick):
                         prior = {"attempts": 0}
                     if prior["attempts"] >= 2:
                         raise RuntimeError("Baseline exceeded its two bounded recovery invocations")
-                    write_json(recovery, {"attempts": prior["attempts"]+1, "preserved": files})
             if recovery is not None or (arm, phase) != ("T0","pre"):
                 progress(f"collecting {phase} episodes", arm, stage)
+                if receipt.exists() or (path.parent / "collection.json").exists():
+                    preserve_scored(receipt, path.parent, checkpoint, image, tasks, batch)
                 handles = remote("workers", arm, stage)
                 if identity(handles) != checkpoint or len(set(handles["sockets"])) != 2:
                     raise ValueError("Both workers must serve the pinned checkpoint")
-                collect(arm, stage, phase, batch, handles["sockets"], checkpoint)
+                if recovery is not None:
+                    write_json(recovery, {"attempts": prior["attempts"]+1, "preserved": files})
+                try:
+                    collect(arm, stage, phase, batch, handles["sockets"], checkpoint)
+                except TransportUnavailable:
+                    preserve_scored(receipt, path.parent, checkpoint, image, tasks, batch)
+                    if recovery is not None:
+                        write_json(recovery, {"attempts": prior["attempts"], "preserved": files})
+                    raise
+                if receipt.exists():
+                    preserve_scored(receipt, path.parent, checkpoint, image, tasks, batch)
                 if recovery is not None:
                     for name, digest in files.items():
                         if sha256(path.parent / name) != digest:
@@ -290,11 +343,20 @@ class LocalRun:
 
     def remote(self, verb, *args):
         cmd = [sys.executable, str(CODE / "pilot_remote.py"), "--config", str(self.remote_config), verb, *args]
-        budget = 90 if verb == "cleanup" else self.tick()
-        result = subprocess.run(cmd, check=True, stdout=subprocess.PIPE, text=True, timeout=budget)
+        budget = 50 if verb == "cleanup_connected" else self.tick()
+        if verb == "park_workers":
+            budget = min(50, budget)
+        result = subprocess.run(cmd, stdout=subprocess.PIPE, text=True, timeout=budget)
+        if result.returncode == 75:
+            raise TransportUnavailable("Managed route or forwarded socket disconnected")
+        if result.returncode == 77:
+            raise UserAuthenticationRequired("Restore the authenticated managed route")
+        result.check_returncode()
         reply = json.loads(result.stdout)
         if verb == "initial" and args == ("T0",) and reply["status"] == "ready" and identity(reply) != self.base:
             raise ValueError("Remote T0 checkpoint differs from the existing baseline")
+        if verb in ("route", "existing_route") and identity(reply) != self.base:
+            raise ValueError("Recovered route returned a different base checkpoint")
         if verb == "release_workers":
             self.adoption_finished = True
         return reply
@@ -326,20 +388,33 @@ class LocalRun:
         # The same advisory lock is held by the foreground driver *and* its
         # collector child until both descriptors close. An orphan may finish.
         with (directory / "collector.lock").open("a") as lock:
+            waited = False
             while True:
                 self.tick()
                 try:
                     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     break
                 except BlockingIOError:
+                    waited = True
                     time.sleep(min(5, self.tick()))
             if summary.exists():
                 return
+            if (arm, phase) != ("T0","pre"):
+                check_legacy_failure(directory)
+            if waited:
+                ready = self.remote("workers", arm, stage)
+                if identity(ready) != checkpoint or ready["sockets"] != sockets:
+                    raise ValueError("The workers changed while waiting for the adopted collector")
             with (directory / "collector.log").open("ab", buffering=0) as log:
                 proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
                                         pass_fds=(lock.fileno(),))
                 try:
-                    code = proc.wait(timeout=self.tick())
+                    while True:
+                        try:
+                            code = proc.wait(timeout=min(self.tick(), 60))
+                            break
+                        except subprocess.TimeoutExpired:
+                            continue
                 except BaseException:
                     if proc.poll() is None:
                         os.killpg(proc.pid, signal.SIGTERM)
@@ -349,8 +424,57 @@ class LocalRun:
                             os.killpg(proc.pid, signal.SIGKILL)
                             proc.wait(timeout=10)
                     raise
+                if code == 75:
+                    raise TransportUnavailable("Collector lost its paired inference transport")
                 if code or not summary.exists():
                     raise RuntimeError(f"Collection {arm}/{phase} exited {code}; see {directory}/collector.log")
+
+
+def run_resilient(operation, now=time.time, sleep=time.sleep):
+    runtime = operation.root / "runtime/sequence"
+    status = runtime / "transport.json"
+    state = read_json(status) if status.exists() else {}
+    waiting = ("waiting_for_transport", "authentication_required")
+    while True:
+        if now() >= operation.deadline:
+            write_json(status, {**state, "status":"deadline_elapsed", "deadline_epoch":operation.deadline})
+            raise TimeoutError("The 48-hour pilot budget has elapsed")
+        try:
+            if state.get("status") in waiting:
+                delay = min(state["next_probe_epoch"], operation.deadline) - now()
+                if delay > 0:
+                    sleep(min(delay, 60))
+                    continue
+                # After an explicit authentication failure, only inspect a
+                # master already restored by the user. This cannot prompt.
+                verb = "existing_route" if state["status"] == "authentication_required" else "route"
+                if operation.remote(verb).get("status") != "ready":
+                    raise ValueError("Unexpected recovery probe result")
+                state = {**state, "status":"restored", "restored_epoch":now()}
+                write_json(status, state)
+            return run_sequence(operation.root, operation.image, operation.dev, operation.training,
+                                operation.remote, operation.collect, operation.wait_t0, operation.tick)
+        except (TransportUnavailable, UserAuthenticationRequired) as error:
+            auth = isinstance(error, UserAuthenticationRequired) or state.get("status") == "authentication_required"
+            if state.get("status") not in waiting:
+                # With no authenticated route, the already-running remote
+                # workers remain subject to their original bounded lease.
+                parked = "original_baseline_active"
+                if operation.adoption_finished or (runtime / "T0-pre-release.json").exists():
+                    try:
+                        reply = operation.remote("park_workers")
+                        if reply.get("status") != "released":
+                            raise ValueError("Failed to verify parked inference workers")
+                        parked = "released"
+                    except (TransportUnavailable, UserAuthenticationRequired):
+                        parked = "unconfirmed_remote_lease"
+                state = {"attempts":0, "first_failure_epoch":now(), "workers":parked}
+            attempts = state["attempts"] + 1
+            delay = (60, 120, 240, 300)[min(attempts-1, 3)]
+            state.update(status="authentication_required" if auth else "waiting_for_transport",
+                         attempts=attempts, next_probe_epoch=min(now()+delay, operation.deadline),
+                         deadline_epoch=operation.deadline)
+            write_json(status, state)
 
 
 def main():
@@ -378,15 +502,21 @@ def main():
             raise KeyboardInterrupt()
         signal.signal(signal.SIGTERM, stop)
         try:
-            result = run_sequence(operation.root, operation.image, operation.dev, operation.training,
-                                  operation.remote, operation.collect, operation.wait_t0, operation.tick)
+            result = run_resilient(operation)
             print(json.dumps({"outcome": result["outcome"], "report": "pilot-results.json"}), flush=True)
         finally:
             # Before adoption, only the original owner may interrupt the still-
             # running baseline. Its container and time bound remain in force.
             if operation.adoption_finished or (runtime / "sequence/T0-pre-release.json").exists():
-                if operation.remote("cleanup").get("status") != "released":
-                    raise RuntimeError("Remote cleanup did not confirm release")
+                interrupted = sys.exc_info()[0] is not None
+                try:
+                    if operation.remote("cleanup_connected").get("status") != "released":
+                        raise RuntimeError("Remote cleanup did not confirm release")
+                    write_json(runtime / "sequence/cleanup.json", {"status":"released"})
+                except Exception:
+                    write_json(runtime / "sequence/cleanup.json", {"status":"unconfirmed"})
+                    if not interrupted:
+                        raise
 
 
 if __name__ == "__main__":

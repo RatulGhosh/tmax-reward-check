@@ -88,5 +88,28 @@ PY
             release.assert_not_called()
 
 
+class TransportClassification(unittest.TestCase):
+    def test_transport_vs_hard_ssh_errors(self):
+        import pilot_remote as remote
+        for text in ['ssh: Could not resolve hostname bastion: nodename nor servname provided, or not known',
+                     'ssh: connect to host host port 22: Operation timed out',
+                     'client_loop: send disconnect: Broken pipe']:
+            self.assertEqual(remote.ssh_failure_code(255,text),75)
+        self.assertEqual(remote.ssh_failure_code(255,'host: Permission denied (publickey).'),77)
+        self.assertIsNone(remote.ssh_failure_code(255,'Host key verification failed.'))
+        self.assertIsNone(remote.ssh_failure_code(1,'RuntimeError: Checkpoint identity mismatch'))
+        self.assertIsNone(remote.ssh_failure_code(1,'Connection refused'))
+        self.assertIsNone(remote.ssh_failure_code(255,'WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!\nConnection reset by peer'))
+
+    def test_only_inference_socket_tracebacks_retry(self):
+        import pilot_collect
+        def row(frame,exc):
+            return dict(status='infrastructure_error',error='  File "run_check.py", line 56, in '+frame+'\n'+exc)
+        self.assertTrue(pilot_collect.inference_disconnect(row('model_call','ConnectionRefusedError: [Errno 61] Connection refused')))
+        self.assertFalse(pilot_collect.inference_disconnect(row('grade','ConnectionRefusedError: [Errno 61] Connection refused')))
+        self.assertFalse(pilot_collect.inference_disconnect(row('model_call','ValueError: wrong checkpoint')))
+        self.assertFalse(pilot_collect.inference_disconnect(row('model_call','TimeoutError: timed out')))
+
+
 if __name__ == "__main__":
     unittest.main()

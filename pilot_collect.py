@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 from pathlib import Path
+import re
 import time
 import uuid
 
@@ -13,6 +14,18 @@ from terminal_env import preflight
 
 
 DEV_SHA256 = "05ce76ffb0128202c40c67fede7d2372049e2e65c0339ab4ce96dd93aa486ad0"
+
+
+def inference_disconnect(record):
+    if record.get("status") != "infrastructure_error":
+        return False
+    trace = record.get("error", "").splitlines()
+    frames = [line for line in trace if line.startswith('  File "')]
+    if not frames or not frames[-1].endswith(", in model_call"):
+        return False
+    return bool(re.fullmatch(
+        r"(?:Connection(?:Refused|Reset|Aborted)Error|BrokenPipeError|FileNotFoundError): \[Errno \d+\] .+|"
+        r"(?:run_check\.)?InferenceFailure: Inference socket closed without a reply", trace[-1]))
 
 
 def grouped(tasks, records, root, policy_id, tokenizer_id):
@@ -95,6 +108,7 @@ def main():
     layout = [task for task in tasks for _ in range(ATTEMPTS)]
     records = [None] * len(layout)
     pending = list(range(len(layout)))
+    other_failures = set()
     with ThreadPoolExecutor(len(args.workers) * args.parallel_per_worker) as pool:
         for _ in range(3):
             invocation = uuid.uuid4().hex[:12]
@@ -103,9 +117,13 @@ def main():
             for i, job in jobs.items():
                 records[i] = job.result()
             pending = [i for i in pending if records[i]["status"] != "scored"]
+            other_failures.update(i for i in pending if not inference_disconnect(records[i]))
             if not pending:
                 break
         if pending:
+            if not other_failures.intersection(pending):
+                print(f"Inference transport interrupted for {len(pending)} unscored slots", flush=True)
+                raise SystemExit(75)
             raise RuntimeError(f"Missing native scores after retries for jobs: {[i+1 for i in pending]}")
     groups = grouped(tasks, records, args.root, args.policy_id, args.tokenizer_id)
     # Only a complete, identity-checked batch can become optimizer input.

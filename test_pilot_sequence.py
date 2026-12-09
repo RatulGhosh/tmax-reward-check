@@ -132,3 +132,128 @@ class SequenceTests(unittest.TestCase):
             self.assertFalse(result["all_initializations_pass"])
             self.assertEqual(recovered, [("pre","initial",env.identities["T0","initial"])])
             self.assertEqual(seq.sha256(folder / "results" / (key+".json")), preserved)
+
+
+class TransportRecoveryTests(unittest.TestCase):
+    def test_wake_restores_same_scored_files_and_reprobes_both_workers(self):
+        from unittest.mock import Mock
+        with tempfile.TemporaryDirectory() as temp:
+            env = Environment(Path(temp), rejected=True)
+            op = Mock(root=env.root, image=env.image, dev=env.dev, training=env.train,
+                      adoption_finished=True, deadline=2000)
+            now = [100]
+            op.tick.side_effect = lambda: op.deadline - now[0]
+            op.wait_t0.return_value = True
+            arm = 'T1'
+            d = env.root / (arm+'-pre')
+            saved = d / 'results/001-dev0-1.json'
+            transcript = d / 'events/001-dev0-1-old.jsonl'
+            def remote(verb, *args):
+                if verb in ('park_workers','route','existing_route'):
+                    return {'status':'ready' if verb.endswith('route') else 'released'}
+                return env.remote(verb,*args)
+            op.remote.side_effect = remote
+            def interrupt(arm, stage, phase, batch, sockets, checkpoint):
+                seq.write_json(d/'collection.json', dict(checkpoint, mode='development', batch=0, paired_seed=17,
+                                                       image=env.image, tasks_sha256=seq.DEV_SHA256))
+                seq.write_json(saved, {'job':1,'attempt':1,'task_id':'dev0','status':'scored','reward':1,
+                                       'event_file':transcript.name})
+                transcript.parent.mkdir()
+                transcript.write_text('{}\n')
+                raise seq.TransportUnavailable('paired sockets disconnected')
+            op.collect.side_effect = interrupt
+            def power_loss(seconds):
+                now[0] += seconds
+                raise KeyboardInterrupt()
+            with self.assertRaises(KeyboardInterrupt):
+                seq.run_resilient(op, now=lambda:now[0], sleep=power_loss)
+            preserved = seq.sha256(saved)
+            record=seq.read_json(env.root/'runtime/sequence/transport.json')
+            self.assertEqual(record['status'],'waiting_for_transport')
+            def resume(arm,stage,phase,batch,sockets,checkpoint):
+                if arm=='T1':
+                    self.assertEqual(seq.sha256(saved),preserved)
+                    self.assertEqual(checkpoint,env.identities[arm,stage])
+                env.collect(arm,stage,phase,batch,sockets,checkpoint)
+            op.collect.side_effect=resume
+            report=seq.run_resilient(op, now=lambda:now[0],sleep=lambda s:now.__setitem__(0,now[0]+s))
+            self.assertEqual(report['outcome'],'stopped_at_predeclared_gate')
+            self.assertEqual(seq.sha256(saved),preserved)
+            self.assertEqual([e for e in env.events if e==('workers','T1','initial')],
+                             [('workers','T1','initial')]*2)
+
+    def test_authentication_wait_only_checks_existing_route_and_expires(self):
+        from unittest.mock import Mock
+        with tempfile.TemporaryDirectory() as temp:
+            op=Mock(root=Path(temp),deadline=220,adoption_finished=True)
+            now=[100]
+            op.tick.side_effect=lambda:op.deadline-now[0]
+            calls=[]
+            def remote(verb,*args):
+                calls.append(verb)
+                if verb=='initial': raise seq.UserAuthenticationRequired('unavailable credentials')
+                if verb in ('park_workers','existing_route'): raise seq.TransportUnavailable('no managed master')
+                self.fail(verb)
+            op.remote.side_effect=remote
+            with self.assertRaises(TimeoutError):
+                seq.run_resilient(op, now=lambda:now[0],sleep=lambda s:now.__setitem__(0,now[0]+s))
+            self.assertEqual(calls.count('initial'),1)
+            self.assertNotIn('route',calls)
+            self.assertEqual(now[0],220)
+            self.assertEqual(seq.read_json(op.root/'runtime/sequence/transport.json')['status'],'deadline_elapsed')
+
+    def test_preserved_transcript_tampering_blocks_workers_after_restart(self):
+        from unittest.mock import Mock
+        with tempfile.TemporaryDirectory() as temp:
+            env = Environment(Path(temp), rejected=True)
+            d = env.root/'T1-pre'
+            checkpoint = env.identities['T1','initial']
+            seq.write_json(d/'collection.json', dict(checkpoint, mode='development', batch=0, paired_seed=17,
+                                                   image=env.image, tasks_sha256=seq.DEV_SHA256))
+            transcript = d/'events/001-dev0-1-orig.jsonl'
+            transcript.parent.mkdir()
+            transcript.write_text('{}\n')
+            seq.write_json(d/'results/001-dev0-1.json', dict(job=1, attempt=1, task_id='dev0', status='scored',
+                                                            reward=1, event_file=transcript.name))
+            receipt=env.root/'runtime/sequence/T1-pre-preserved.json'
+            seq.preserve_scored(receipt,d,checkpoint,env.image,env.dev,None)
+            transcript.write_text('{"changed":true}\n')
+            remote = Mock(side_effect=env.remote)
+            with self.assertRaisesRegex(ValueError,'previously complete native'):
+                seq.run_sequence(env.root,env.image,env.dev,env.train,remote,env.collect,lambda:True,lambda:None)
+            self.assertFalse(any(e[0]=='workers' for e in env.events))
+
+    def test_legacy_missing_native_verifier_error_stays_fatal(self):
+        with tempfile.TemporaryDirectory() as temp:
+            d=Path(temp)
+            (d/'collector.log').write_text('RuntimeError: Missing native scores after retries for jobs: [1]\n')
+            def row(frame,exc):
+                return dict(status='infrastructure_error',error='  File "run_check.py", line 56, in '+frame+'\n'+exc)
+            err=d/'errors/001-a-1-invocation.json'
+            seq.write_json(err,row('model_call','ConnectionRefusedError: [Errno 61] Connection refused'))
+            seq.check_legacy_failure(d)
+            seq.write_json(err,row('grade','ConnectionRefusedError: [Errno 61] Connection refused'))
+            with self.assertRaisesRegex(RuntimeError,'non-transport'):
+                seq.check_legacy_failure(d)
+
+    def test_network_backoff_reaches_five_minutes_and_stops_at_deadline(self):
+        from unittest.mock import Mock
+        with tempfile.TemporaryDirectory() as temp:
+            op = Mock(root=Path(temp), deadline=1010, adoption_finished=True)
+            now = [100]
+            op.tick.side_effect = lambda: op.deadline - now[0]
+            seen = []
+            def remote(verb, *args):
+                if verb == 'park_workers':
+                    return {'status': 'released'}
+                seen.append((verb, now[0]))
+                raise seq.TransportUnavailable('route unavailable')
+            op.remote.side_effect = remote
+            def wait(seconds):
+                self.assertLessEqual(seconds,60)
+                now[0] += seconds
+            with self.assertRaises(TimeoutError):
+                seq.run_resilient(op, now=lambda:now[0], sleep=wait)
+            self.assertEqual(seen, [('initial',100),('route',160),('route',280),('route',520),('route',820)])
+            self.assertEqual(now[0],1010)
+            self.assertEqual(seq.read_json(op.root/'runtime/sequence/transport.json')['workers'],'released')
