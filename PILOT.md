@@ -67,4 +67,23 @@ PILOT_SCRATCH_GIB=80 bash pilot_launch.sh "$UPDATE_RUN" "$CHECKPOINT" "$BATCH_DA
 
 After the last batch, rerun the development evaluation on each final checkpoint with the original paired seed and a new output directory. Pass the three final summaries to `pilot_report.py --pre ... --post ...` in T0, T1, T2 order. Report actual optimizer steps, successes, task-level differences and GPU-hours alongside the matched budget. A single seed and eight training tasks can establish whether the training path works and how much it costs.
 
+## Resume the fixed pilot
+
+Use the manual commands above for a standalone reproduction. The resumable driver adopts an existing T0 pre-evaluation and two already-launched SFT jobs. It expects the frozen contracts under `record/`, the frozen `data/rl.jsonl`, `data/sft.jsonl`, `encoded/sft.jsonl`, and the original collection receipt under `T0-pre/` in the pilot run directory.
+
+Keep each configuration JSON file private (mode 0600), and use owner-only control directories (0700). Stage `pilot_host.py` and the reviewed inference and training source on the GPU host. Create three configurations. In the host configuration, set `deadline_epoch` to the Unix timestamp for the original run deadline, 48 hours after the contract start. The host bounds every new job by the time remaining.
+
+| Configuration | Fields |
+|---|---|
+| Coordinator, on the machine running task containers | `run_root`, `development_tasks` (the frozen 40-task JSONL), `remote_config` (local transport JSON), `existing_t0_pid` (integer collector PID), and `cpu_image` (the content-addressed verifier image in the T0 receipt). Relative paths resolve against this JSON file. |
+| Local SSH transport | `ssh_host` is the managed SSH alias. `control_socket` and the two `sockets` use absolute paths in the same private local directory. `remote_sockets` lists the corresponding two remote worker sockets in order. Set `remote_helper` and `remote_config` to the absolute host paths of the host helper and its JSON file. Set `tape_root` to the absolute local pilot directory and `rl_task_ids` to the eight task IDs in frozen inventory order. `remote_python` optionally selects the host interpreter. |
+| GPU host | Set `base` to the pinned T0 snapshot, `base_identity` to its two digests from `pilot_train.py identity`, and `sft_runs` to a map from `T1` and `T2` to their original supervisor run directories. Each needs a sibling `<run-name>.exit` receipt and a promoted `artifacts/checkpoint/`. Set `sft_sha256` to the encoded tape digest and `root` to the private controller directory for RL runs. Set `batches` to 4. Supply the pinned `image` and `image_digest`, `trainer_code`, `inference_code`, `podman_storage`, `xdg_runtime`, `worker_control`, `worker_gpus` (two), and `training_gpu`. Record the original worker container names' shared `initial_prefix` and their exact `initial_ids` in slot order. Use a distinct run-specific `worker_prefix` for their successors. |
+
+```sh
+python pilot_sequence.py --config "$COORDINATOR_CONFIG" --plan
+python -u pilot_sequence.py --config "$COORDINATOR_CONFIG"
+```
+
+The plan check runs locally. The driver waits for the original baseline summary before releasing its inference workers, then evaluates T1 and T2 on the same two GPU slots. All three pre-evaluations must pass the frozen gate. On failure the driver writes a report and stops. On success it collects four fixed two-task batches per arm, evaluates each final checkpoint, and writes `pilot-results.json`. Track the current operation in `runtime/sequence/current.json`. Rerun the same command after an interruption. The driver verifies completed summaries and checkpoint receipts and reattaches to an update already accepted for that arm and batch. Cleanup releases the verified run-owned inference workers and stops any in-flight optimizer job owned by the controller. The private SSH connection stays available for inspection until the operator closes it. Checkpoints, native scores, and private run logs stay in their run directories.
+
 The released demonstrations and environments come from the Allen Institute for AI. [SFT demonstrations](https://huggingface.co/datasets/allenai/tmax-sft) · [SFT environments and native grading records](https://huggingface.co/datasets/allenai/TMax-SFT-16.5K) · [RL environments](https://huggingface.co/datasets/allenai/TMax-15K) · [Source model](https://huggingface.co/Qwen/Qwen3-4B)
