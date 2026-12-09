@@ -16,8 +16,13 @@ name_prefix=${WORKER_NAME_PREFIX:-tmax-$(basename "$run_dir")}
 driver_library=${CUDA_DRIVER_LIBRARY:-$(readlink -f /lib64/libcuda.so.1)}
 wall_time=${WORKER_WALL_TIME:-6h}
 test -O "$run_dir" && test "$(stat -c %a "$run_dir")" = 700
-test -f "$model_dir/model.safetensors.index.json"
+test -f "$model_dir/model.safetensors.index.json" || test -f "$model_dir/model.safetensors"
 test "$(podman image inspect --format '{{.Digest}}' "$image_ref")" = "$expected_digest"
+pilot_flags=()
+if [[ ${TMAX_PILOT_TOKENS:-0} == 1 ]]; then
+    trainer=$(realpath "$(dirname "$0")/pilot_train.py")
+    pilot_flags+=(--env TMAX_PILOT_TOKENS=1 --mount "type=bind,src=$trainer,dst=/worker/pilot_train.py,ro=true")
+fi
 
 for idx in "$@"; do
     [[ $idx =~ ^[0-9]+$ ]]
@@ -53,5 +58,5 @@ for idx in "$@"; do
         --mount "type=bind,src=$model_dir,dst=/model,ro=true" \
         --mount "type=bind,src=$code,dst=/worker/qwen_worker.py,ro=true" \
         --mount "type=bind,src=$socket_dir,dst=/ipc,rw=true" \
-        "$image_ref" /usr/bin/timeout --kill-after=15s "$wall_time" python -u /worker/qwen_worker.py
+        "${pilot_flags[@]}" "$image_ref" /usr/bin/timeout --kill-after=15s "$wall_time" python -u /worker/qwen_worker.py
 done

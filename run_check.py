@@ -42,8 +42,8 @@ def append_event(path, value):
         file.write(json.dumps(value, ensure_ascii=False) + "\n")
 
 
-def turn_seed(task_id, attempt, turn):
-    value = f"tmax-mixed-dec08-v1/{task_id}/{attempt}/{turn}".encode()
+def turn_seed(task_id, attempt, turn, seed_namespace="tmax-mixed-dec08-v1"):
+    value = f"{seed_namespace}/{task_id}/{attempt}/{turn}".encode()
     return int.from_bytes(hashlib.sha256(value).digest()[:8], "big") >> 1
 
 
@@ -84,7 +84,7 @@ def parse_action(text):
     return args["command"]
 
 
-def run_episode(job, task, worker, root, image, invocation):
+def run_episode(job, task, worker, root, image, invocation, seed_namespace="tmax-mixed-dec08-v1"):
     global_id = job + 1
     attempt = job % ATTEMPTS + 1
     task_id = task["task_id"]
@@ -97,7 +97,8 @@ def run_episode(job, task, worker, root, image, invocation):
         return existing
     event_path = root / "events" / f"{episode_key}-{invocation}.jsonl"
     started = time.time()
-    result = dict(task_id=task_id, attempt=attempt, job=global_id, gpu_worker=worker.parent.name,
+    worker_name = worker.parent.name if worker.name == "model.sock" else worker.name
+    result = dict(task_id=task_id, attempt=attempt, job=global_id, gpu_worker=worker_name,
                   started=started, turns=0, generated_tokens=0, actions=0)
     env = None
     try:
@@ -116,12 +117,14 @@ def run_episode(job, task, worker, root, image, invocation):
             if budget <= 0:
                 stop_reason = "response_limit"
                 break
-            seed = turn_seed(task_id, attempt, turn)
+            seed = turn_seed(task_id, attempt, turn, seed_namespace)
             response = model_call(worker, messages, seed, min(ACTION_LIMIT, budget))
             result["turns"] = turn
             result["generated_tokens"] += response["generated_tokens"]
-            append_event(event_path, {"turn": turn, "seed": seed, "model": response})
-            if time.monotonic() - episode_start >= EPISODE_SECONDS:
+            expired = time.monotonic() - episode_start >= EPISODE_SECONDS
+            append_event(event_path, {"turn": turn, "seed": seed, "model": response,
+                                      "within_action_deadline": not expired})
+            if expired:
                 stop_reason = "time_limit"
                 break
             if response["finish_reason"] == "context":
@@ -154,7 +157,8 @@ def run_episode(job, task, worker, root, image, invocation):
         reward = env.grade()
         if type(reward) not in (bool, int) or reward not in (0, 1):
             raise RuntimeError(f"Non-binary native reward: {reward!r}")
-        result.update(status="scored", reward=int(reward), stop_reason=stop_reason)
+        result.update(status="scored", reward=int(reward), stop_reason=stop_reason,
+                      event_file=event_path.name)
     except Exception:
         result.update(status="infrastructure_error", error=traceback.format_exc(limit=8))
     finally:

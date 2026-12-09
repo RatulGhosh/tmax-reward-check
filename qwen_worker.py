@@ -84,7 +84,7 @@ class SampleEachSequence:
 
 
 @torch.inference_mode()
-def generate(jobs, model, tokenizer):
+def generate(jobs, model, tokenizer, training_identity=None):
     padded = tokenizer.pad(
         {"input_ids": [j.prompt for j in jobs]}, padding=True, return_tensors="pt"
     ).to("cuda")
@@ -107,12 +107,17 @@ def generate(jobs, model, tokenizer):
         generated = full[:job.limit]
         eos = next((i for i, token in enumerate(generated) if token in eos_ids), None)
         content = generated if eos is None else generated[:eos]
-        job.answer.put({
+        answer = {
             "text": tokenizer.decode(content, skip_special_tokens=False),
             "prompt_tokens": len(job.prompt),
             "generated_tokens": len(generated) if eos is None else eos + 1,
             "finish_reason": "length" if eos is None else "stop",
-        })
+        }
+        if training_identity is not None:
+            answer.update(training_identity)
+            answer["prompt_ids"] = job.prompt
+            answer["response_ids"] = generated[:answer["generated_tokens"]]
+        job.answer.put(answer)
 
 
 def main():
@@ -122,6 +127,10 @@ def main():
     actual_uuid = str(torch.cuda.get_device_properties(0).uuid).lower().removeprefix("gpu-")
     if torch.cuda.device_count() != 1 or actual_uuid != expected_uuid:
         raise RuntimeError(f"CUDA device selection mismatch: expected {expected_uuid}, saw {actual_uuid}")
+    training_identity = None
+    if os.environ.get("TMAX_PILOT_TOKENS") == "1":
+        from pilot_train import checkpoint_identity
+        training_identity = checkpoint_identity(Path("/model"))
     tokenizer = AutoTokenizer.from_pretrained("/model", local_files_only=True, padding_side="left")
     model = AutoModelForCausalLM.from_pretrained(
         "/model", local_files_only=True, torch_dtype=torch.bfloat16,
@@ -162,7 +171,7 @@ def main():
                 except queue.Empty:
                     break
             try:
-                generate(batch, model, tokenizer)
+                generate(batch, model, tokenizer, training_identity)
             except Exception as error:
                 traceback.print_exc()
                 for job in batch:

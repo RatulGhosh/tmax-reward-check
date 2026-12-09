@@ -2,6 +2,8 @@
 
 This experiment measures whether an unchanged Qwen3-4B terminal agent can both succeed and fail on the same development task across four independent attempts. The decision rule is fixed in advance. Proceed to a three-arm training pilot when at least four of 40 task groups contain one, two or three successes. A group with zero or four successes provides no within-group variation in a binary outcome reward.
 
+The [three-arm pilot](PILOT.md) compares direct GRPO with two supervised initializations on the same student and verified file-processing tasks.
+
 ## What runs
 
 * The student is the post-trained `Qwen/Qwen3-4B` checkpoint at revision `1cfa9a7208912126459214e8b04321603b3df60c`. Two A100-80GB inference workers ran in BF16. There is no teacher inference, gradient update or trained adapter in the reward check.
