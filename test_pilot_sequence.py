@@ -106,3 +106,29 @@ class SequenceTests(unittest.TestCase):
             self.assertTrue(env.run()["all_initializations_pass"])
             self.assertEqual(len(env.jobs), 12)
             self.assertIn(("reattach", "T0", 2), env.events)
+
+    def test_adopted_dead_collector_reuses_scores_and_same_checkpoint(self):
+        with tempfile.TemporaryDirectory() as root:
+            env = Environment(Path(root), rejected=True)
+            folder = env.root / "T0-pre"
+            s = seq.read_json(folder / "summary.json")
+            (folder / "summary.json").unlink()
+            contract = {k:s[k] for k in ("policy_id","tokenizer_id","mode","batch","tasks_sha256","paired_seed","image")}
+            seq.write_json(folder / "collection.json", contract)
+            key = "001-dev0-1"
+            seq.write_json(folder / "results" / (key+".json"), {"job":1,"attempt":1,"task_id":"dev0",
+                           "status":"scored","reward":1,"event_file":key+"-orig.jsonl"})
+            (folder / "events").mkdir()
+            (folder / "events" / (key+"-orig.jsonl")).write_text("{}\n")
+            preserved = seq.sha256(folder / "results" / (key+".json"))
+            recovered = []
+            def collect(arm, stage, phase, batch, sockets, ident):
+                if arm != "T0":
+                    return env.collect(arm, stage, phase, batch, sockets, ident)
+                recovered.append((phase, stage, ident))
+                env.summarize(arm, stage, phase, batch)
+            result = seq.run_sequence(env.root, env.image, env.dev, env.train, env.remote, collect,
+                                      lambda: False, lambda: None)
+            self.assertFalse(result["all_initializations_pass"])
+            self.assertEqual(recovered, [("pre","initial",env.identities["T0","initial"])])
+            self.assertEqual(seq.sha256(folder / "results" / (key+".json")), preserved)

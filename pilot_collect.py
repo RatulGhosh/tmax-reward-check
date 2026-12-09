@@ -90,14 +90,23 @@ def main():
             json.dump(contract, f)
     for task in tasks:
         preflight(task, image=args.image)
-    invocation = uuid.uuid4().hex[:12]
     seed_space = f"tmax-pilot/{args.paired_seed}/{args.mode}/{args.batch}"
     start = time.monotonic()
+    layout = [task for task in tasks for _ in range(ATTEMPTS)]
+    records = [None] * len(layout)
+    pending = list(range(len(layout)))
     with ThreadPoolExecutor(len(args.workers) * args.parallel_per_worker) as pool:
-        jobs = [pool.submit(run_episode, i, task, args.workers[i % len(args.workers)],
-                            args.root, args.image, invocation, seed_space)
-                for i, task in enumerate(t for t in tasks for _ in range(ATTEMPTS))]
-        records = [job.result() for job in jobs]
+        for _ in range(3):
+            invocation = uuid.uuid4().hex[:12]
+            jobs = {i: pool.submit(run_episode, i, layout[i], args.workers[i % len(args.workers)],
+                                   args.root, args.image, invocation, seed_space) for i in pending}
+            for i, job in jobs.items():
+                records[i] = job.result()
+            pending = [i for i in pending if records[i]["status"] != "scored"]
+            if not pending:
+                break
+        if pending:
+            raise RuntimeError(f"Missing native scores after retries for jobs: {[i+1 for i in pending]}")
     groups = grouped(tasks, records, args.root, args.policy_id, args.tokenizer_id)
     # Only a complete, identity-checked batch can become optimizer input.
     if args.mode == "train":

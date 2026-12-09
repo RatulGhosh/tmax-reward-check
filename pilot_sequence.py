@@ -59,6 +59,29 @@ def collection_name(arm, phase, batch):
     return f"{arm}-batch-{batch+1}" if phase == "train" else f"{arm}-{phase}"
 
 
+def scored_baseline_files(directory, checkpoint, image, dev):
+    contract = directory / "collection.json"
+    if read_json(contract) != {**checkpoint, "paired_seed": 17, "batch": 0,
+                               "mode": "development", "tasks_sha256": DEV_SHA256, "image": image}:
+        raise ValueError("Baseline recovery requires the identical collection contract")
+    files = {"collection.json": sha256(contract)}
+    for path in sorted((directory / "results").glob("*.json")):
+        row = read_json(path)
+        job = row["job"]
+        if type(job) is not int or not 1 <= job <= len(dev)*4:
+            raise ValueError(f"Invalid saved baseline job in {path.name}")
+        task, attempt = dev[(job-1)//4], (job-1)%4+1
+        stem = f"{job:03d}-{task}-{attempt}"
+        event_name = row["event_file"]
+        if (path.name != stem + ".json" or (row["task_id"], row["attempt"]) != (task, attempt) or
+                row["status"] != "scored" or type(row["reward"]) is not int or row["reward"] not in (0, 1) or
+                Path(event_name).name != event_name or not event_name.startswith(stem+"-")):
+            raise ValueError(f"Invalid saved native baseline score in {path.name}")
+        files["results/"+path.name] = sha256(path)
+        files["events/"+event_name] = sha256(directory / "events" / event_name)
+    return files
+
+
 def check_summary(path, known, image, dev, training, batch):
     s = read_json(path)
     expected = {"paired_seed": 17, "image": image, "batch": batch or 0, **known}
@@ -100,15 +123,31 @@ def run_sequence(root, image, dev, training, remote, collect, wait_t0, tick):
         checkpoint = known[(arm, stage)]
         path = root / collection_name(arm, phase, batch) / "summary.json"
         if not path.exists():
+            recovery = None
             if arm == "T0" and phase == "pre":
                 progress("adopting baseline evaluation", arm, stage)
-                wait_t0()
-            else:
+                if wait_t0() is False and not path.exists():
+                    recovery = runtime / "T0-pre-recovery.json"
+                    files = scored_baseline_files(path.parent, checkpoint, image, dev)
+                    if recovery.exists():
+                        prior = read_json(recovery)
+                        if any(files.get(k) != v for k, v in prior["preserved"].items()):
+                            raise ValueError("An adopted baseline score or transcript changed after recovery")
+                    else:
+                        prior = {"attempts": 0}
+                    if prior["attempts"] >= 2:
+                        raise RuntimeError("Baseline exceeded its two bounded recovery invocations")
+                    write_json(recovery, {"attempts": prior["attempts"]+1, "preserved": files})
+            if recovery is not None or (arm, phase) != ("T0","pre"):
                 progress(f"collecting {phase} episodes", arm, stage)
                 handles = remote("workers", arm, stage)
                 if identity(handles) != checkpoint or len(set(handles["sockets"])) != 2:
                     raise ValueError("Both workers must serve the pinned checkpoint")
                 collect(arm, stage, phase, batch, handles["sockets"], checkpoint)
+                if recovery is not None:
+                    for name, digest in files.items():
+                        if sha256(path.parent / name) != digest:
+                            raise ValueError("A previously complete native baseline record changed")
         s = check_summary(path, checkpoint, image, dev, training, batch)
         release = runtime / (path.parent.name + "-release.json")
         bound = {"checkpoint": checkpoint, "summary_sha256": sha256(path)}
@@ -265,9 +304,13 @@ class LocalRun:
         while not summary.exists():
             try:
                 os.kill(self.pid, 0)
-            except ProcessLookupError as exc:
-                raise RuntimeError("The adopted baseline exited before producing its summary; inspect its log") from exc
+            except ProcessLookupError:
+                # kill(pid, 0) does not signal the collector. Only confirmed
+                # disappearance opens the existing directory to a scored-only retry.
+                self.adoption_finished = True
+                return summary.exists()
             time.sleep(min(10, self.tick()))
+        return True
 
     def collect(self, arm, stage, phase, batch, sockets, checkpoint):
         directory = self.root / collection_name(arm, phase, batch)

@@ -25,6 +25,8 @@ TURN_LIMIT = 64
 RESPONSE_LIMIT = 16384
 ACTION_LIMIT = 2048
 EPISODE_SECONDS = 900
+MODEL_REPLY_TIMEOUT = 720
+GRADING_GRACE = 180
 
 
 class InferenceFailure(RuntimeError):
@@ -50,7 +52,7 @@ def turn_seed(task_id, attempt, turn, seed_namespace="tmax-mixed-dec08-v1"):
 def model_call(socket_path, messages, seed, limit):
     request = json.dumps(dict(messages=messages, seed=seed, max_new_tokens=limit))
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
-        connection.settimeout(720)
+        connection.settimeout(MODEL_REPLY_TIMEOUT)
         connection.connect(str(socket_path))
         connection.sendall(request.encode() + b"\n")
         with connection.makefile("rb") as stream:
@@ -104,7 +106,8 @@ def run_episode(job, task, worker, root, image, invocation, seed_namespace="tmax
     try:
         # The workspace must outlive the action deadline so the native verifier
         # can collect the last state, including when a generation times out.
-        env = terminal_env.create(task, image=image, run_id=f"tmaxrc-{global_id:03d}-{invocation}", timeout_s=EPISODE_SECONDS + 180)
+        env = terminal_env.create(task, image=image, run_id=f"tmaxrc-{global_id:03d}-{invocation}",
+                                  timeout_s=EPISODE_SECONDS + MODEL_REPLY_TIMEOUT + GRADING_GRACE)
         messages = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": task["description"]}]
         remaining_errors = 3
         episode_start = time.monotonic()
