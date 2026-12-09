@@ -1,0 +1,23 @@
+# Linux x86-64 inference image for the Qwen3-4B worker.
+# The recorded experiment used an existing image with these runtime versions.
+# This standalone recipe was checked against public release metadata; its image
+# has not been rebuilt or GPU-tested as part of the recorded run.
+FROM public.ecr.aws/docker/library/python:3.12.11-slim-bookworm@sha256:c00fc7b44d844b6da22861ec24af43968a5200eac4ec607b4725d585165d6b49
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends gcc libc6-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN python -m pip install --no-cache-dir \
+    'torch @ https://files.pythonhosted.org/packages/f3/82/fea946351658e6534db52d2cc12bc53087cbf87f9440c5f180f367c1950b/torch-2.13.0-cp312-cp312-manylinux_2_28_x86_64.whl#sha256=796633c4cdf0fe2cdced72d8f88f22e73dbcfce83132763162f6d4bff13b820b' \
+    'transformers==4.51.3' 'accelerate==1.14.0' 'safetensors==0.8.0' \
+    'tokenizers==0.21.4' 'triton==3.7.1' 'huggingface-hub==0.36.2' \
+    'numpy==2.4.6' 'packaging==26.2' 'cuda-toolkit==13.0.3' \
+    'cuda-bindings==13.3.1' 'nvidia-cuda-runtime==13.0.96' \
+    'nvidia-cudnn-cu13==9.20.0.48' \
+    && python -c 'import torch, transformers; assert torch.version.cuda == "13.0" and transformers.__version__ == "4.51.3"'
+
+ENV HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 HF_DATASETS_OFFLINE=1 \
+    TOKENIZERS_PARALLELISM=false PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
+
+WORKDIR /worker

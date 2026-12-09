@@ -1,0 +1,49 @@
+--- a/launch_workers.sh
++++ b/launch_workers.sh
+@@ -22,6 +22,8 @@
+ for idx in "$@"; do
+     [[ $idx =~ ^[0-9]+$ ]]
+     uuid=$(nvidia-smi -i "$idx" --query-gpu=uuid --format=csv,noheader)
++    minor=$(nvidia-smi -i "$uuid" -q -x | python3 -c 'import sys,xml.etree.ElementTree as E; print(E.parse(sys.stdin).findtext("./gpu/minor_number"))')
++    [[ $minor =~ ^[0-9]+$ ]]
+     compute_uuids=$(nvidia-smi --query-compute-apps=gpu_uuid --format=csv,noheader)
+     if grep -Fxq "$uuid" <<< "$compute_uuids"; then
+         echo "GPU $idx already has compute processes" >&2
+@@ -38,13 +40,14 @@
+         --name "${name_prefix}-$idx" \
+         --env LD_LIBRARY_PATH=/usr/local/lib --env HF_HUB_OFFLINE=1 \
+         --env TRANSFORMERS_OFFLINE=1 --env TOKENIZERS_PARALLELISM=false \
++        --env "CUDA_VISIBLE_DEVICES=$uuid" --env "EXPECTED_GPU_UUID=$uuid" \
+         --env OMP_NUM_THREADS=2 --env PYTHONDONTWRITEBYTECODE=1 \
+         --env HOME=/tmp --env TMPDIR=/tmp --env HF_HOME=/tmp/.hf \
+         --env XDG_CACHE_HOME=/tmp/.cache --env TRITON_CACHE_DIR=/tmp/triton \
+         --env TRITON_LIBCUDA_PATH=/usr/local/lib \
+         --env TORCHINDUCTOR_CACHE_DIR=/tmp/torchinductor --env CUDA_CACHE_PATH=/tmp/cuda \
+         --device=/dev/nvidiactl --device=/dev/nvidia-uvm --device=/dev/nvidia-uvm-tools \
+-        --device="/dev/nvidia$idx" \
++        --device="/dev/nvidia$minor" \
+         --mount "type=bind,src=$driver_library,dst=/usr/local/lib/libcuda.so.1,ro=true" \
+         --mount "type=bind,src=$driver_library,dst=/usr/local/lib/libcuda.so,ro=true" \
+         --mount "type=bind,src=$model_dir,dst=/model,ro=true" \
+--- a/qwen_worker.py
++++ b/qwen_worker.py
+@@ -118,6 +118,10 @@
+ def main():
+     os.umask(0o077)
+     torch.set_num_threads(2)
++    expected_uuid = os.environ["EXPECTED_GPU_UUID"].lower().removeprefix("gpu-")
++    actual_uuid = str(torch.cuda.get_device_properties(0).uuid).lower().removeprefix("gpu-")
++    if torch.cuda.device_count() != 1 or actual_uuid != expected_uuid:
++        raise RuntimeError(f"CUDA device selection mismatch: expected {expected_uuid}, saw {actual_uuid}")
+     tokenizer = AutoTokenizer.from_pretrained("/model", local_files_only=True, padding_side="left")
+     model = AutoModelForCausalLM.from_pretrained(
+         "/model", local_files_only=True, torch_dtype=torch.bfloat16,
+@@ -147,7 +151,7 @@
+     server = Server(SOCKET, Handler)
+     threading.Thread(target=server.serve_forever, daemon=True).start()
+     signal.signal(signal.SIGTERM, lambda *_: exit(0))
+-    print(f"Ready on {SOCKET} ({model.config._name_or_path}, {torch.cuda.get_device_name()})", flush=True)
++    print(f"Ready on {SOCKET} ({model.config._name_or_path}, {torch.cuda.get_device_name()}, {actual_uuid})", flush=True)
+     try:
+         while True:
+             batch = [jobs.get()]
